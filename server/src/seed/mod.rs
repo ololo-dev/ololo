@@ -15,7 +15,7 @@
 //! pattern). Idempotent across restarts via the skip-on-slug check.
 
 pub mod judges;
-mod markdown;
+pub(crate) mod markdown;
 pub mod report_judge;
 
 pub use judges::seed_judges;
@@ -340,6 +340,16 @@ async fn link_campaign_parts(
             }
         }
     }
+}
+
+/// What an upsert of a judge definition did to its row — or,
+/// when it was only asked to look, would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpsertOutcome {
+    Created,
+    Updated,
+    Unchanged,
 }
 
 enum SeedOutcome {

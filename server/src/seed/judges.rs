@@ -6,10 +6,11 @@
 //! changes. Log-and-continue on per-file failure.
 
 use arena_core::entities::judges;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde::Deserialize;
 use uuid::Uuid;
 
+pub use super::UpsertOutcome;
 pub(crate) use super::markdown::split_frontmatter;
 
 #[derive(Debug, Deserialize)]
@@ -105,16 +106,27 @@ pub fn load_judge_defs(dir: &std::path::Path) -> (LoadedJudgeDefs, JudgeParseErr
 }
 
 fn parse_judge_file(path: &std::path::Path) -> Result<JudgeSeedDef, String> {
-    let label = path.file_name().and_then(|s| s.to_str()).unwrap_or("judge");
-    let file_stem = path
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "filename has no stem".to_string())?;
+    let src = std::fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
+    parse_judge_source(file_name, &src)
+}
+
+/// Parse and validate one judge definition from its file's name (the stem is
+/// the slug) and text. The boot seed reads the text off the server's disk;
+/// `POST /api/admin/judges/push` is handed it by the client.
+pub fn parse_judge_source(file_name: &str, src: &str) -> Result<JudgeSeedDef, String> {
+    let label = file_name;
+    let file_stem = std::path::Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| "filename has no stem".to_string())?;
     let slug = crate::api::projects::validate_slug(file_stem)
         .map_err(|_| format!("invalid judge slug '{file_stem}'"))?;
 
-    let src = std::fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
-    let (fm, body) = split_frontmatter(&src, label).map_err(|e| format!("frontmatter: {e}"))?;
+    let (fm, body) = split_frontmatter(src, label).map_err(|e| format!("frontmatter: {e}"))?;
     let fm: JudgeFrontmatter =
         serde_yaml::from_str(fm).map_err(|e| format!("frontmatter parse: {e}"))?;
     if fm.name.is_empty() {
@@ -261,6 +273,87 @@ fn parse_judge_file(path: &std::path::Path) -> Result<JudgeSeedDef, String> {
     })
 }
 
+/// Bring the `judges` row in line with a definition, matched by slug: insert
+/// it when no row answers to the slug, refresh the row when it says something
+/// else, leave it when it already says this. The definition is the source of
+/// truth for every column it owns; the model override and the avatar are the
+/// admin's and are never touched. With `write` off nothing changes and the
+/// answer is what a write would do.
+pub async fn upsert_judge<C: ConnectionTrait>(
+    db: &C,
+    def: &JudgeSeedDef,
+    write: bool,
+) -> Result<UpsertOutcome, sea_orm::DbErr> {
+    let existing = judges::Entity::find()
+        .filter(judges::Column::Slug.eq(&def.slug))
+        .one(db)
+        .await?;
+    let Some(existing) = existing else {
+        if write {
+            let now = chrono::Utc::now();
+            let am = judges::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                slug: Set(def.slug.clone()),
+                name: Set(def.name.clone()),
+                description: Set(def.description.clone()),
+                prompt: Set(def.prompt.clone()),
+                rating_scale: Set(def.rating_scale.clone()),
+                kind: Set(def.kind.clone()),
+                scope: Set(def.scope.clone()),
+                evidence_mode: Set(def.evidence_mode.clone()),
+                evidence_needs: Set(def.evidence_needs.clone()),
+                criteria: Set(def.criteria.clone()),
+                probes_config: Set(def.probes_config.clone()),
+                max_interactive: Set(def.max_interactive),
+                avatar_url: Set(None),
+                ignore_paths: Set(def.ignore_paths.clone()),
+                llm_provider_id_fk: Set(None),
+                llm_model: Set(None),
+                llm_pool_id_fk: Set(None),
+                llm_source_order: Set(arena_core::llm::resolve::SOURCE_ORDER_POOL_FIRST.to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+            };
+            judges::Entity::insert(am).exec(db).await?;
+        }
+        return Ok(UpsertOutcome::Created);
+    };
+
+    let unchanged = existing.name == def.name
+        && existing.description == def.description
+        && existing.prompt == def.prompt
+        && existing.rating_scale == def.rating_scale
+        && existing.kind == def.kind
+        && existing.scope == def.scope
+        && existing.evidence_mode == def.evidence_mode
+        && existing.evidence_needs == def.evidence_needs
+        && existing.criteria == def.criteria
+        && existing.probes_config == def.probes_config
+        && existing.max_interactive == def.max_interactive
+        && existing.ignore_paths == def.ignore_paths;
+    if unchanged {
+        return Ok(UpsertOutcome::Unchanged);
+    }
+    if write {
+        let mut am: judges::ActiveModel = existing.into();
+        am.name = Set(def.name.clone());
+        am.description = Set(def.description.clone());
+        am.prompt = Set(def.prompt.clone());
+        am.rating_scale = Set(def.rating_scale.clone());
+        am.kind = Set(def.kind.clone());
+        am.scope = Set(def.scope.clone());
+        am.evidence_mode = Set(def.evidence_mode.clone());
+        am.evidence_needs = Set(def.evidence_needs.clone());
+        am.criteria = Set(def.criteria.clone());
+        am.probes_config = Set(def.probes_config.clone());
+        am.max_interactive = Set(def.max_interactive);
+        am.ignore_paths = Set(def.ignore_paths.clone());
+        am.updated_at = Set(chrono::Utc::now());
+        judges::Entity::update(am).exec(db).await?;
+    }
+    Ok(UpsertOutcome::Updated)
+}
+
 pub async fn seed_judges_with_dir(
     db: &DatabaseConnection,
     dir: &std::path::Path,
@@ -281,96 +374,21 @@ pub async fn seed_judges_with_dir(
     }
 
     for (path, def) in defs {
-        match judges::Entity::find()
-            .filter(judges::Column::Slug.eq(&def.slug))
-            .one(db)
-            .await
-        {
-            Ok(Some(existing)) => {
-                let unchanged = existing.name == def.name
-                    && existing.description == def.description
-                    && existing.prompt == def.prompt
-                    && existing.rating_scale == def.rating_scale
-                    && existing.kind == def.kind
-                    && existing.scope == def.scope
-                    && existing.evidence_mode == def.evidence_mode
-                    && existing.evidence_needs == def.evidence_needs
-                    && existing.criteria == def.criteria
-                    && existing.probes_config == def.probes_config
-                    && existing.max_interactive == def.max_interactive
-                    && existing.ignore_paths == def.ignore_paths;
-                if unchanged {
-                    tracing::info!(slug = %def.slug, "seed: judge unchanged, skipping");
-                    skipped += 1;
-                } else {
-                    // File differs from DB → refresh the row. The markdown
-                    // files are the source of truth on restart.
-                    let mut am: judges::ActiveModel = existing.into();
-                    am.name = Set(def.name.clone());
-                    am.description = Set(def.description.clone());
-                    am.prompt = Set(def.prompt.clone());
-                    am.rating_scale = Set(def.rating_scale.clone());
-                    am.kind = Set(def.kind.clone());
-                    am.scope = Set(def.scope.clone());
-                    am.evidence_mode = Set(def.evidence_mode.clone());
-                    am.evidence_needs = Set(def.evidence_needs.clone());
-                    am.criteria = Set(def.criteria.clone());
-                    am.probes_config = Set(def.probes_config.clone());
-                    am.max_interactive = Set(def.max_interactive);
-                    am.ignore_paths = Set(def.ignore_paths.clone());
-                    am.updated_at = Set(chrono::Utc::now());
-                    match judges::Entity::update(am).exec(db).await {
-                        Ok(_) => {
-                            tracing::info!(slug = %def.slug, "seed: refreshed judge from file");
-                            updated += 1;
-                        }
-                        Err(e) => {
-                            tracing::warn!(file = %path.display(), error = %e, "seed: judge update failed, skipping");
-                            skipped += 1;
-                        }
-                    }
-                }
+        match upsert_judge(db, &def, true).await {
+            Ok(UpsertOutcome::Unchanged) => {
+                tracing::info!(slug = %def.slug, "seed: judge unchanged, skipping");
+                skipped += 1;
             }
-            Ok(None) => {
-                let now = chrono::Utc::now();
-                let am = judges::ActiveModel {
-                    id: Set(Uuid::new_v4()),
-                    slug: Set(def.slug.clone()),
-                    name: Set(def.name.clone()),
-                    description: Set(def.description.clone()),
-                    prompt: Set(def.prompt.clone()),
-                    rating_scale: Set(def.rating_scale.clone()),
-                    kind: Set(def.kind.clone()),
-                    scope: Set(def.scope.clone()),
-                    evidence_mode: Set(def.evidence_mode.clone()),
-                    evidence_needs: Set(def.evidence_needs.clone()),
-                    criteria: Set(def.criteria.clone()),
-                    probes_config: Set(def.probes_config.clone()),
-                    max_interactive: Set(def.max_interactive),
-                    avatar_url: Set(None),
-                    ignore_paths: Set(def.ignore_paths.clone()),
-                    llm_provider_id_fk: Set(None),
-                    llm_model: Set(None),
-                    llm_pool_id_fk: Set(None),
-                    llm_source_order: Set(
-                        arena_core::llm::resolve::SOURCE_ORDER_POOL_FIRST.to_string()
-                    ),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                };
-                match judges::Entity::insert(am).exec(db).await {
-                    Ok(_) => {
-                        tracing::info!(slug = %def.slug, "seed: inserted judge");
-                        inserted += 1;
-                    }
-                    Err(e) => {
-                        tracing::warn!(file = %path.display(), error = %e, "seed: judge insert failed, skipping");
-                        skipped += 1;
-                    }
-                }
+            Ok(UpsertOutcome::Updated) => {
+                tracing::info!(slug = %def.slug, "seed: refreshed judge from file");
+                updated += 1;
+            }
+            Ok(UpsertOutcome::Created) => {
+                tracing::info!(slug = %def.slug, "seed: inserted judge");
+                inserted += 1;
             }
             Err(e) => {
-                tracing::warn!(file = %path.display(), error = %e, "seed: judge slug lookup failed, skipping");
+                tracing::warn!(file = %path.display(), error = %e, "seed: judge upsert failed, skipping");
                 skipped += 1;
             }
         }

@@ -299,10 +299,33 @@ async fn resolve_judge_slugs(
             .into_iter()
             .map(|j| (j.slug, j.id))
             .collect();
+    check_judge_refs(envelope, |slug| judge_id_by_slug.contains_key(slug))?;
+    Ok(judge_id_by_slug)
+}
+
+/// The judge slugs the server knows, plus the ones a caller vouches for.
+async fn resolve_known_judges(
+    state: &AppState,
+    assumed: &[String],
+) -> Result<HashSet<String>, ExportImportError> {
+    Ok(arena_core::entities::judges::Entity::find()
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|j| j.slug)
+        .chain(assumed.iter().cloned())
+        .collect())
+}
+
+/// Refuse an envelope whose tasks name a judge `known` does not answer for.
+fn check_judge_refs(
+    envelope: &ExportEnvelope,
+    known: impl Fn(&str) -> bool,
+) -> Result<(), ExportImportError> {
     for task in &envelope.tasks {
         for jref in &task.judges {
             let slug = jref.slug();
-            if !judge_id_by_slug.contains_key(slug) {
+            if !known(slug) {
                 return Err(ExportImportError::BadRequest(format!(
                     "task {} references unknown judge slug '{slug}'",
                     task.ordinal
@@ -310,7 +333,7 @@ async fn resolve_judge_slugs(
             }
         }
     }
-    Ok(judge_id_by_slug)
+    Ok(())
 }
 
 pub async fn export_project(
@@ -1081,6 +1104,11 @@ pub async fn apply_seed(
     State(state): State<AppState>,
     Json(envelope): Json<ExportEnvelope>,
 ) -> Result<Response, ExportImportError> {
+    Ok(Json(apply_seed_envelope(&state, admin.id, envelope).await?).into_response())
+}
+
+/// The slug a seed envelope is keyed by, validated.
+fn seed_slug(envelope: &ExportEnvelope) -> Result<String, ExportImportError> {
     if envelope.schema_version != SCHEMA_VERSION {
         return Err(ExportImportError::UnsupportedSchema);
     }
@@ -1094,8 +1122,46 @@ pub async fn apply_seed(
                 "seed envelope must carry a slug (it is the upsert key)".into(),
             )
         })?;
-    let slug = crate::api::projects::validate_slug(raw_slug)
-        .map_err(|e| ExportImportError::BadRequest(format!("invalid slug: {e}")))?;
+    crate::api::projects::validate_slug(raw_slug)
+        .map_err(|e| ExportImportError::BadRequest(format!("invalid slug: {e}")))
+}
+
+/// Everything an upsert checks before it writes, and nothing else: the
+/// definition's own shape and the judges it names. Returns the slug and
+/// whether a project already answers to it — what a dry run reports.
+///
+/// `assumed_judges` are slugs to take as known although the server has no
+/// such judge yet: the judges the same push is about to create, which a dry
+/// run of the whole push has not written.
+pub(crate) async fn check_seed_envelope(
+    state: &AppState,
+    envelope: &ExportEnvelope,
+    assumed_judges: &[String],
+) -> Result<(String, bool), ExportImportError> {
+    let slug = seed_slug(envelope)?;
+    crate::validation::tags::validate_tags(&envelope.project.tags)
+        .map_err(|e| ExportImportError::BadRequest(e.to_string()))?;
+    validate_campaign_shape(envelope)?;
+    validate_envelope_tasks(envelope)?;
+    let known = resolve_known_judges(state, assumed_judges).await?;
+    check_judge_refs(envelope, |slug| known.contains(slug))?;
+    let exists = projects::Entity::find()
+        .filter(projects::Column::Slug.eq(&slug))
+        .one(&state.db)
+        .await?
+        .is_some();
+    Ok((slug, exists))
+}
+
+/// Upsert a project from a seed envelope, matched by slug — the body of
+/// `/apply-seed`, shared with `/push` (which parses the envelope out of the
+/// pushed markdown first).
+pub(crate) async fn apply_seed_envelope(
+    state: &AppState,
+    admin_id: Uuid,
+    envelope: ExportEnvelope,
+) -> Result<ApplySeedResponse, ExportImportError> {
+    let slug = seed_slug(&envelope)?;
 
     let existing = projects::Entity::find()
         .filter(projects::Column::Slug.eq(&slug))
@@ -1105,7 +1171,7 @@ pub async fn apply_seed(
     let (project_id, created, counts) = match existing {
         Some(project) => {
             let id = project.id;
-            let counts = apply_envelope_to_project(&state, project, &envelope).await?;
+            let counts = apply_envelope_to_project(state, project, &envelope).await?;
             (id, false, counts)
         }
         None => {
@@ -1114,7 +1180,7 @@ pub async fn apply_seed(
                 .map_err(|e| ExportImportError::BadRequest(e.to_string()))?;
             validate_campaign_shape(&envelope)?;
             validate_envelope_tasks(&envelope)?;
-            let judge_id_by_slug = resolve_judge_slugs(&state, &envelope).await?;
+            let judge_id_by_slug = resolve_judge_slugs(state, &envelope).await?;
             // Category: find-or-create, matching boot-seed semantics.
             let resolved_category = match envelope.project.category.as_deref().map(str::trim) {
                 Some(name) if !name.is_empty() && name.chars().count() <= 100 => {
@@ -1125,10 +1191,10 @@ pub async fn apply_seed(
             };
             let inserted_tasks = envelope.tasks.len();
             let id = insert_project_from_envelope(
-                &state,
+                state,
                 &envelope,
                 &judge_id_by_slug,
-                admin.id,
+                admin_id,
                 Some(slug.clone()),
                 resolved_category,
                 envelope.project.public,
@@ -1153,7 +1219,7 @@ pub async fn apply_seed(
         "apply-seed: project upserted from pushed envelope"
     );
 
-    Ok(Json(ApplySeedResponse {
+    Ok(ApplySeedResponse {
         project_id,
         name: envelope.project.name,
         created,
@@ -1161,8 +1227,14 @@ pub async fn apply_seed(
         tasks_inserted: counts.1,
         tasks_deleted: counts.2,
     })
-    .into_response())
 }
+
+mod push;
+pub use push::{PushProjectRequest, PushProjectResponse, push_project};
+mod push_definitions;
+pub use push_definitions::{
+    PushDefinitionsRequest, PushDefinitionsResponse, PushedDefinition, push_judges,
+};
 
 #[cfg(test)]
 mod tests;

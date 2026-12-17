@@ -72,12 +72,37 @@ pub(crate) fn split_frontmatter<'a>(
 /// Task files are sorted by filename so ordinals are stable regardless of
 /// filesystem iteration order.
 pub fn load_markdown_project(dir: &Path) -> Result<ExportEnvelope, String> {
-    let readme_path = dir.join("readme.md");
-    let readme_src =
-        std::fs::read_to_string(&readme_path).map_err(|e| format!("readme.md: {e}"))?;
-    let (fm, body) = split_frontmatter(&readme_src, "readme.md")?;
-    let readme: ReadmeFrontmatter =
-        serde_yaml::from_str(fm).map_err(|e| format!("readme.md frontmatter: {e}"))?;
+    parse_markdown_project(read_markdown_project(dir)?)
+}
+
+/// A project definition's markdown files, held in memory: everything the
+/// loader needs, wherever the files came from — the seed directory on disk,
+/// or a client's push (`POST /api/admin/projects/push`).
+pub struct MarkdownProjectFiles {
+    /// The project's slug: on disk, the directory's name.
+    pub slug: String,
+    /// `readme.md`.
+    pub readme: String,
+    /// `tasks/*.md`, or why there is no `tasks/` to read.
+    pub tasks: Result<Vec<MarkdownTaskFile>, String>,
+    /// What to call the tasks directory in an error message.
+    pub tasks_label: String,
+}
+
+/// One `tasks/<n>.<name>.md`: its file name and its source (or why the
+/// source could not be read).
+pub struct MarkdownTaskFile {
+    pub name: String,
+    pub source: Result<String, String>,
+}
+
+/// Read a project directory's markdown files. Only what cannot wait fails
+/// here; a missing `tasks/` or an unreadable task file is carried along, for
+/// the parser to report where it always did (a campaign parent has no
+/// `tasks/` by design).
+fn read_markdown_project(dir: &Path) -> Result<MarkdownProjectFiles, String> {
+    let readme =
+        std::fs::read_to_string(dir.join("readme.md")).map_err(|e| format!("readme.md: {e}"))?;
 
     // Slug = directory name. This is the dedup key for seeding.
     let slug = dir
@@ -90,6 +115,52 @@ pub fn load_markdown_project(dir: &Path) -> Result<ExportEnvelope, String> {
                 dir.display()
             )
         })?;
+
+    let tasks_dir = dir.join("tasks");
+    let tasks = match std::fs::read_dir(&tasks_dir) {
+        Ok(entries) => {
+            let mut paths: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+                .map(|e| e.path())
+                .collect();
+            paths.sort();
+            Ok(paths
+                .into_iter()
+                .map(|path| MarkdownTaskFile {
+                    name: path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("task")
+                        .to_string(),
+                    source: std::fs::read_to_string(&path).map_err(|e| e.to_string()),
+                })
+                .collect())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e.to_string()),
+        Err(e) => return Err(format!("tasks dir: {e}")),
+    };
+
+    Ok(MarkdownProjectFiles {
+        slug,
+        readme,
+        tasks,
+        tasks_label: tasks_dir.display().to_string(),
+    })
+}
+
+/// Parse a project's markdown files into an `ExportEnvelope` — the one
+/// parser behind the boot seed, a re-read, `push-seeds` and a client's push.
+pub fn parse_markdown_project(files: MarkdownProjectFiles) -> Result<ExportEnvelope, String> {
+    let MarkdownProjectFiles {
+        slug,
+        readme: readme_src,
+        tasks: task_sources,
+        tasks_label,
+    } = files;
+    let (fm, body) = split_frontmatter(&readme_src, "readme.md")?;
+    let readme: ReadmeFrontmatter =
+        serde_yaml::from_str(fm).map_err(|e| format!("readme.md frontmatter: {e}"))?;
 
     // The readme body is the project description. If the frontmatter also
     // supplied a description, the body wins (it is the authored prose).
@@ -166,23 +237,18 @@ pub fn load_markdown_project(dir: &Path) -> Result<ExportEnvelope, String> {
     // refused), so finding both is an authoring mistake worth naming.
     let is_campaign_parent = !project.parts.is_empty();
 
-    let tasks_dir = dir.join("tasks");
-    let mut task_files: Vec<std::path::PathBuf> = match std::fs::read_dir(&tasks_dir) {
-        Ok(entries) => entries
-            .flatten()
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
-            .map(|e| e.path())
-            .collect(),
-        Err(e) if is_campaign_parent && e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let mut task_files = match task_sources {
+        Ok(files) => files,
+        Err(_) if is_campaign_parent => Vec::new(),
         Err(e) => return Err(format!("tasks dir: {e}")),
     };
-    task_files.sort();
+    // By file name, so ordinals are stable whatever order the files came in.
+    task_files.sort_by(|a, b| a.name.cmp(&b.name));
 
     if is_campaign_parent {
         if !task_files.is_empty() {
             return Err(format!(
-                "campaign parent declares `parts:` and also has task files in {} — a parent hosts no sessions, so its tasks would never run",
-                tasks_dir.display()
+                "campaign parent declares `parts:` and also has task files in {tasks_label} — a parent hosts no sessions, so its tasks would never run"
             ));
         }
         return Ok(ExportEnvelope {
@@ -193,16 +259,16 @@ pub fn load_markdown_project(dir: &Path) -> Result<ExportEnvelope, String> {
     }
 
     if task_files.is_empty() {
-        return Err(format!("tasks: no *.md files in {}", tasks_dir.display()));
+        return Err(format!("tasks: no *.md files in {tasks_label}"));
     }
 
     let mut tasks = Vec::with_capacity(task_files.len());
-    for tf in &task_files {
-        let label = tf.file_name().and_then(|s| s.to_str()).unwrap_or("task");
-        let ordinal = parse_ordinal_from_filename(tf).ok_or_else(|| {
+    for tf in task_files {
+        let label = tf.name.as_str();
+        let ordinal = parse_ordinal_from_filename(Path::new(label)).ok_or_else(|| {
             format!("{label}: filename must start with '<n>.' where <n> is the ordinal")
         })?;
-        let src = std::fs::read_to_string(tf).map_err(|e| format!("{label}: {e}"))?;
+        let src = tf.source.map_err(|e| format!("{label}: {e}"))?;
         let (fm, body) = split_frontmatter(&src, label)?;
         let task_fm: TaskFrontmatter =
             serde_yaml::from_str(fm).map_err(|e| format!("{label} frontmatter: {e}"))?;

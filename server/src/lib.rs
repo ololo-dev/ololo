@@ -359,6 +359,11 @@ pub fn build_router(state: AppState) -> Router {
             post(api::admin_export_import::apply_seed),
         )
         .route(
+            "/api/admin/projects/push",
+            post(api::admin_export_import::push_project)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
             "/api/admin/settings",
             get(api::settings::get_settings).put(api::settings::put_settings),
         )
@@ -393,6 +398,11 @@ pub fn build_router(state: AppState) -> Router {
             get(api::judges::list).post(api::judges::create),
         )
         .route("/api/admin/judges/sync", post(api::judges::sync))
+        .route(
+            "/api/admin/judges/push",
+            post(api::admin_export_import::push_judges)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/api/admin/judges/usage", get(api::judges::usage))
         .route(
             "/api/admin/llm/providers",

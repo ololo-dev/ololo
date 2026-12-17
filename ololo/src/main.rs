@@ -36,7 +36,7 @@ mod test_util;
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use cli::{Cli, Commands, PlayFlags, ProfileCommands};
+use cli::{Cli, Commands, DefinitionCommands, PlayFlags, ProfileCommands, ProjectCommands};
 use config::resolve_server_url;
 use std::io::IsTerminal;
 
@@ -232,6 +232,48 @@ async fn main() {
         }
         Commands::Health { dir, json } => commands::run_health(dir, json).await,
         Commands::Update { check } => commands::run_update(check).await,
+        Commands::Push {
+            dir,
+            only,
+            skip_judges,
+            skip_commentators,
+            dry_run,
+        } => {
+            let opts = commands::PushOptions {
+                only,
+                skip_judges,
+                skip_commentators,
+                dry_run,
+            };
+            commands::run_push(&cli.profile, dir, opts).await
+        }
+        Commands::Project(args) => match args.command {
+            ProjectCommands::Push { dirs, dry_run } => {
+                commands::run_project_push(&cli.profile, dirs, dry_run).await
+            }
+        },
+        Commands::Judge(args) => match args.command {
+            DefinitionCommands::Push { paths, dry_run } => {
+                commands::run_definitions_push(
+                    &cli.profile,
+                    commands::DefKind::Judge,
+                    paths,
+                    dry_run,
+                )
+                .await
+            }
+        },
+        Commands::Commentator(args) => match args.command {
+            DefinitionCommands::Push { paths, dry_run } => {
+                commands::run_definitions_push(
+                    &cli.profile,
+                    commands::DefKind::Commentator,
+                    paths,
+                    dry_run,
+                )
+                .await
+            }
+        },
         Commands::Profile(args) => match args.command {
             ProfileCommands::List => commands::run_profile_list(&cli.profile),
             ProfileCommands::Remove { name } => commands::run_profile_remove(&name).await,

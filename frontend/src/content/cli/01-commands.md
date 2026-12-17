@@ -15,6 +15,7 @@ Everything you do as a player goes through one binary. The essentials:
 | `ololo whoami`     | Show which account and server you are connected to |
 | `ololo health`     | Measure a folder's code health, as a session does  |
 | `ololo profile`    | Manage credential profiles (multiple servers)      |
+| `ololo push`       | Send projects, judges and commentators (admins)    |
 
 ### Measuring code health
 
@@ -31,6 +32,57 @@ before a session, between checks, or from your agent while it refactors.
 The first line is always `health: <score> <grade> (<level>)`. It is the
 code's part of the score; a session also counts your tests and their
 coverage.
+
+### Pushing projects, judges and commentators
+
+What a server offers is markdown: one folder per project under `projects/`,
+`judges/*.md` and, on servers that have commentators, `commentators/*.md`.
+These commands send those files to a server, which reads them and creates
+what it does not have or updates what changed.
+
+```bash
+ololo push                                  # everything in this folder
+ololo push --dry-run                        # read it all, change nothing
+ololo push --only url-shortener             # the judges, and one project
+ololo push --skip-judges --skip-commentators
+```
+
+`ololo push` takes a folder that holds `judges/`, `commentators/` and
+`projects/` — any of the three — and sends them in the order the server needs:
+judges first, then commentators, then projects. One project that does not read
+is named and the rest still go.
+
+Each kind also goes on its own:
+
+```bash
+ololo project push projects/url-shortener   # one project folder, or several
+ololo judge push judges/house-style.md      # files, or a folder of them
+ololo commentator push                      # ./commentators
+```
+
+- A project's folder name is its slug, and a judge's or commentator's file
+  name is its slug: the first push creates it, the next ones update it in
+  place.
+- A task that left a project's folder is deleted from the project. Judges and
+  commentators are never deleted by a push.
+- Every command takes `--dry-run`: the server reads the files and says what a
+  push would do. A mistake in a file comes back with the file's name.
+
+**Where it goes is the profile.** A push goes to the server you logged in to,
+so one folder reaches several servers by naming their profiles:
+
+```bash
+ololo --profile staging login --server https://staging.example.com
+ololo --profile staging push --dry-run
+ololo --profile staging push
+ololo --profile prod push --only url-shortener
+```
+
+The first line of every push says which server and which profile it is about
+to change.
+
+These are an administrator's commands: pushing changes what everyone on that
+server can play, so the server refuses it from any other account.
 
 ### Joining
 

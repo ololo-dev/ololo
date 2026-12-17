@@ -143,6 +143,84 @@ pub enum Commands {
 
     /// Manage credential profiles
     Profile(ProfileArgs),
+
+    /// Send a whole content folder to the profile's server: its judges/,
+    /// commentators/ and projects/, in the order the server needs them.
+    /// Needs an administrator's login there.
+    Push {
+        /// The folder that holds judges/, commentators/ and projects/.
+        /// Default: the current folder.
+        dir: Option<PathBuf>,
+        /// Push only the project with this slug. Repeat it for several.
+        #[arg(long, value_name = "SLUG")]
+        only: Vec<String>,
+        /// Leave the judges out.
+        #[arg(long)]
+        skip_judges: bool,
+        /// Leave the commentators out.
+        #[arg(long)]
+        skip_commentators: bool,
+        /// Have the server read every file and say what a push would do,
+        /// without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Work with project definitions: send one to the server
+    Project(ProjectArgs),
+
+    /// Work with judge definitions: send them to the server
+    Judge(DefinitionArgs),
+
+    /// Work with commentator definitions: send them to the server
+    Commentator(DefinitionArgs),
+}
+
+#[derive(Parser)]
+pub struct ProjectArgs {
+    #[command(subcommand)]
+    pub command: ProjectCommands,
+}
+
+#[derive(Parser)]
+pub struct DefinitionArgs {
+    #[command(subcommand)]
+    pub command: DefinitionCommands,
+}
+
+/// What `ololo judge` and `ololo commentator` share: both are one markdown
+/// file per definition, named `<slug>.md`.
+#[derive(Subcommand)]
+pub enum DefinitionCommands {
+    /// Send definition files to the server: it creates the ones it does not
+    /// have and refreshes the ones that changed. Nothing is deleted.
+    /// Needs an administrator's login on that server.
+    Push {
+        /// Files named <slug>.md, or folders of them. Default: ./judges for
+        /// judges, ./commentators for commentators.
+        paths: Vec<PathBuf>,
+        /// Have the server read the files and say what a push would do,
+        /// without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProjectCommands {
+    /// Send a project's files (readme.md and tasks/*.md) to the server: it
+    /// creates the project, or updates the one with the folder's name.
+    /// Needs an administrator's login on that server.
+    Push {
+        /// The project's folder; its name is the project's slug. Default:
+        /// the current folder. Several folders are pushed in the order
+        /// given, a campaign's parent after its parts.
+        dirs: Vec<PathBuf>,
+        /// Have the server read the files and say what a push would do,
+        /// without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Parser)]
@@ -203,6 +281,125 @@ pub enum ProfileCommands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_push_takes_folders_and_a_dry_run() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["ololo", "project", "push"]).unwrap();
+        let Commands::Project(args) = cli.command else {
+            panic!("project command");
+        };
+        let ProjectCommands::Push { dirs, dry_run } = args.command;
+        assert!(
+            dirs.is_empty() && !dry_run,
+            "bare push = this folder, for real"
+        );
+
+        let cli = Cli::try_parse_from([
+            "ololo",
+            "project",
+            "push",
+            "projects/a",
+            "projects/b",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Commands::Project(args) = cli.command else {
+            panic!("project command");
+        };
+        let ProjectCommands::Push { dirs, dry_run } = args.command;
+        assert_eq!(
+            dirs,
+            [PathBuf::from("projects/a"), PathBuf::from("projects/b")]
+        );
+        assert!(dry_run);
+    }
+
+    #[test]
+    fn push_takes_a_folder_and_what_to_leave_out() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["ololo", "push"]).unwrap();
+        let Commands::Push {
+            dir,
+            only,
+            skip_judges,
+            skip_commentators,
+            dry_run,
+        } = cli.command
+        else {
+            panic!("push command");
+        };
+        assert!(dir.is_none() && only.is_empty());
+        assert!(!skip_judges && !skip_commentators && !dry_run);
+
+        // The profile is the target, wherever on the line it is named.
+        let cli = Cli::try_parse_from([
+            "ololo",
+            "push",
+            "content",
+            "--only",
+            "fizzbuzz",
+            "--only",
+            "tetris",
+            "--skip-judges",
+            "--skip-commentators",
+            "--dry-run",
+            "--profile",
+            "staging",
+        ])
+        .unwrap();
+        assert_eq!(cli.profile, "staging");
+        let Commands::Push {
+            dir,
+            only,
+            skip_judges,
+            skip_commentators,
+            dry_run,
+        } = cli.command
+        else {
+            panic!("push command");
+        };
+        assert_eq!(dir, Some(PathBuf::from("content")));
+        assert_eq!(only, ["fizzbuzz", "tetris"]);
+        assert!(skip_judges && skip_commentators && dry_run);
+    }
+
+    #[test]
+    fn judges_and_commentators_push_files_or_folders() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["ololo", "-p", "prod", "judge", "push"]).unwrap();
+        assert_eq!(cli.profile, "prod");
+        let Commands::Judge(args) = cli.command else {
+            panic!("judge command");
+        };
+        let DefinitionCommands::Push { paths, dry_run } = args.command;
+        assert!(
+            paths.is_empty() && !dry_run,
+            "bare push = ./judges, for real"
+        );
+
+        let cli = Cli::try_parse_from([
+            "ololo",
+            "commentator",
+            "push",
+            "commentators/play-by-play.md",
+            "more",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Commands::Commentator(args) = cli.command else {
+            panic!("commentator command");
+        };
+        let DefinitionCommands::Push { paths, dry_run } = args.command;
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("commentators/play-by-play.md"),
+                PathBuf::from("more")
+            ]
+        );
+        assert!(dry_run);
+    }
 
     #[test]
     fn profile_commands_parse() {

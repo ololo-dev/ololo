@@ -67,7 +67,9 @@ cargo run -p server --bin push-seeds -- --url https://your-deployment.example --
 cargo run -p server --bin push-seeds -- --url https://your-deployment.example --only fizzbuzz --skip-judges
 ```
 
-Auth: an **admin's** token from `--token`, `$ARENA_ADMIN_TOKEN`, or `~/.config/ololo/credentials.toml` (profile matching the target URL; `ololo_` PATs are accepted by the admin API).
+The same from the CLI, with no checkout and no cargo: `ololo push [dir] [--dry-run] [--only <slug>]… [--skip-judges]` sends a folder's `judges/` and `projects/`; `ololo project push <dir>…` and `ololo judge push [paths]…` send one kind. The target is the CLI profile (`ololo --profile staging push`). Unlike `push-seeds`, the CLI parses nothing: it posts the raw files to `POST /api/admin/{projects,judges}/push` and the server runs the seed parsers and the boot seed's own upserts — so a judge push also carries `kind`, `scope`, `evidence` and `probes`, which the CRUD path cannot change on an existing judge. (The CLI also has `ololo commentator push`, for editions that have commentators; this one does not.)
+
+Auth: an **admin's** token from `--token`, `$ARENA_ADMIN_TOKEN`, or `~/.config/ololo/credentials.toml` (profile matching the target URL; `ololo_` PATs are accepted by the admin API). The CLI commands take the token from the profile.
 
 ### Frontend (`frontend/`) — uses pnpm, not npm
 
